@@ -1,80 +1,116 @@
 #include "fileMapping.h"
 
-#include <stddef.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <unistd.h>
-
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <fcntl.h>
+#include <unistd.h>
 
-typedef struct FileMapping
+struct FileMapping
 {
-  int fd;
-  size_t fsize;
-  unsigned char *dataPtr;
-  char *fname;
-} FileMapping;
+    void *data;
+    size_t size;
+};
 
-FileMapping *fileMappingCreate(const char *fname)
+/* Общая часть: отображает уже открытый fd и закрывает его.
+ * После mmap() дескриптор больше не нужен: отображение держит ссылку на файл само. */
+static FileMapping *mapDescriptor(int fd, size_t size, const char *fname)
 {
-  int fd = open(fname, O_RDWR);
-  if (fd < 0)
-  {
-    printf("fileMappingCreate - open failed, fname = %s, %s\n", fname, strerror(errno));
-    return NULL;
-  }
+    void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED)
+    {
+        fprintf(stderr, "mmap(%s): %s\n", fname, strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    if (close(fd) == -1)
+        fprintf(stderr, "close(%s): %s\n", fname, strerror(errno));
 
-  struct stat st;
-  if (fstat(fd, &st) < 0)
-  {
-    printf("fileMappingCreate - fstat failed, fname = %s, %s\n", fname, strerror(errno));
-    close(fd);
-    return NULL;
-  }
-
-  size_t fsize = (size_t)st.st_size;
-
-  unsigned char *dataPtr = (unsigned char *)mmap(NULL, fsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (dataPtr == MAP_FAILED)
-  {
-    printf("fileMappingCreate - mmap failed, fname = %s, %s\n", fname, strerror(errno));
-    close(fd);
-    return NULL;
-  }
-
-  FileMapping *mapping = (FileMapping *)malloc(sizeof(FileMapping));
-  if (mapping == NULL)
-  {
-    printf("fileMappingCreate - malloc failed, fname = %s, %s\n", fname, strerror(errno));
-    munmap(dataPtr, fsize);
-    close(fd);
-    return NULL;
-  }
-
-  mapping->fd = fd;
-  mapping->fsize = fsize;
-  mapping->dataPtr = dataPtr;
-
-  return mapping;
+    FileMapping *mapping = malloc(sizeof(FileMapping));
+    if (mapping == NULL)
+    {
+        perror("malloc");
+        munmap(data, size);
+        return NULL;
+    }
+    mapping->data = data;
+    mapping->size = size;
+    return mapping;
 }
 
-void fileMappingClose(FileMapping *mapping)
+FileMapping *fileMappingCreate(const char *fname, size_t size)
 {
-  munmap(mapping->dataPtr, mapping->fsize);
-  close(mapping->fd);
-  free(mapping);
+    /* O_EXCL: файл обязан быть новым, чужой файл (или симлинк) не перезапишем. */
+    int fd = open(fname, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1)
+    {
+        fprintf(stderr, "open(%s): %s\n", fname, strerror(errno));
+        return NULL;
+    }
+
+    /* Новый файл пустой, а mmap за пределами файла даёт SIGBUS — растягиваем его.
+     * ftruncate заполняет новое место нулями. */
+    if (ftruncate(fd, (off_t)size) == -1)
+    {
+        fprintf(stderr, "ftruncate(%s): %s\n", fname, strerror(errno));
+        close(fd);
+        unlink(fname);
+        return NULL;
+    }
+
+    FileMapping *mapping = mapDescriptor(fd, size, fname);
+    if (mapping == NULL)
+        unlink(fname);
+    return mapping;
 }
 
-unsigned char *fileMappingGetPointer(FileMapping *mapping)
+FileMapping *fileMappingOpen(const char *fname)
 {
-  return mapping->dataPtr;
+    int fd = open(fname, O_RDWR);
+    if (fd == -1)
+    {
+        fprintf(stderr, "open(%s): %s\n", fname, strerror(errno));
+        return NULL;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) == -1)
+    {
+        fprintf(stderr, "fstat(%s): %s\n", fname, strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    if (st.st_size == 0)
+    {
+        fprintf(stderr, "%s: файл пустой, отображать нечего\n", fname);
+        close(fd);
+        return NULL;
+    }
+
+    return mapDescriptor(fd, (size_t)st.st_size, fname);
 }
 
-unsigned int fileMappingGetSize(FileMapping *mapping)
+void *fileMappingGetPointer(FileMapping *mapping)
 {
-  return (unsigned int)mapping->fsize;
+    return mapping->data;
+}
+
+size_t fileMappingGetSize(FileMapping *mapping)
+{
+    return mapping->size;
+}
+
+int fileMappingClose(FileMapping *mapping)
+{
+    int result = 0;
+    if (munmap(mapping->data, mapping->size) == -1)
+    {
+        perror("munmap");
+        result = -1;
+    }
+    free(mapping);
+    return result;
 }
