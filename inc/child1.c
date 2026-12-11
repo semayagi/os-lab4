@@ -1,82 +1,49 @@
-/*
- * child1: переводит порцию в общем буфере в верхний регистр
- * и передаёт эстафету child2.
- * Запуск (делает parent): ./child1 <файл-отображение> <pid child2>
- */
 #define _POSIX_C_SOURCE 200809L
 
 #include "fileMapping.h"
-#include "shared.h"
 
-#include <ctype.h>
-#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include <sys/types.h>
 
 int main(int argc, char *argv[])
 {
     if (argc != 3)
     {
-        fprintf(stderr, "Использование: %s <файл> <pid child2>\n", argv[0]);
-        return EXIT_FAILURE;
+        fprintf(stderr, "Использование: child1 <файл> <pid child2>\n");
+        return 1;
     }
+    pid_t child2 = atoi(argv[2]);
 
-    char *end;
-    errno = 0;
-    long child2Pid = strtol(argv[2], &end, 10);
-    if (errno != 0 || *end != '\0' || child2Pid <= 0)
-    {
-        fprintf(stderr, "child1: некорректный pid child2: %s\n", argv[2]);
-        return EXIT_FAILURE;
-    }
-
-    /* Сигнал уже заблокирован (маска унаследована от parent), повторяем на случай ручного запуска. */
-    if (blockSignals(0) == -1)
-        return EXIT_FAILURE;
-
-    FileMapping *mapping = fileMappingOpen(argv[1]);
+    FileMapping *mapping = fileMappingOpen(argv[1], sizeof(SharedData));
     if (mapping == NULL)
-        return EXIT_FAILURE;
-    if (fileMappingGetSize(mapping) < sizeof(SharedBlock))
+        return 1;
+    SharedData *shared = fileMappingGetPointer(mapping);
+
+    // SIGUSR1 уже заблокирован: маска досталась от parent через fork и exec
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+
+    int sig;
+    while (1)
     {
-        fprintf(stderr, "child1: файл меньше SharedBlock\n");
-        fileMappingClose(mapping);
-        return EXIT_FAILURE;
-    }
-    SharedBlock *block = fileMappingGetPointer(mapping);
+        sigwait(&set, &sig); // ждём, пока parent положит строку
 
-    fprintf(stderr, "[child1 pid=%d] запущен\n", (int)getpid());
-
-    int status = EXIT_SUCCESS;
-    for (;;)
-    {
-        if (waitSyncSignal() == -1)
-        {
-            status = EXIT_FAILURE;
+        if (shared->finished)
             break;
+
+        for (int i = 0; shared->data[i] != '\0'; i++)
+        {
+            if (shared->data[i] >= 'a' && shared->data[i] <= 'z')
+                shared->data[i] = shared->data[i] - 'a' + 'A';
         }
 
-        if (block->finished)
-        {
-            /* Передаём команду завершения дальше по цепочке. */
-            if (sendSyncSignal((pid_t)child2Pid) == -1)
-                status = EXIT_FAILURE;
-            break;
-        }
-
-        for (size_t i = 0; i < block->length; ++i)
-            block->data[i] = (char)toupper((unsigned char)block->data[i]);
-        fprintf(stderr, "[child1 pid=%d] верхний регистр, %zu байт\n", (int)getpid(), block->length);
-
-        if (sendSyncSignal((pid_t)child2Pid) == -1)
-        {
-            status = EXIT_FAILURE;
-            break;
-        }
+        kill(child2, SIGUSR1); // дальше строку обрабатывает child2
     }
 
-    if (fileMappingClose(mapping) == -1)
-        status = EXIT_FAILURE;
-    return status;
+    kill(child2, SIGUSR1); // child2 увидит finished и тоже завершится
+    fileMappingClose(mapping);
+    return 0;
 }

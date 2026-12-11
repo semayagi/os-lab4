@@ -1,16 +1,21 @@
 #pragma once
 #include <stddef.h>
 
+#define BUF_SIZE 1024
+
+// То, что лежит в общем файле. Его видят все три процесса.
+typedef struct SharedData
+{
+    int finished;        // 1 - строк больше не будет, детям пора завершаться
+    char data[BUF_SIZE]; // текущая строка
+} SharedData;
+
 typedef struct FileMapping FileMapping;
 
-/* Родитель: создаёт новый файл fname размером size байт и отображает его в память. */
+// parent: создаёт файл нужного размера и отображает его в память
 FileMapping *fileMappingCreate(const char *fname, size_t size);
-
-/* Дочерние процессы: открывают существующий файл и отображают его целиком. */
-FileMapping *fileMappingOpen(const char *fname);
+// child1, child2: отображают уже созданный файл
+FileMapping *fileMappingOpen(const char *fname, size_t size);
 
 void *fileMappingGetPointer(FileMapping *mapping);
-size_t fileMappingGetSize(FileMapping *mapping);
-
-/* Снимает отображение (munmap). Возвращает 0 или -1 при ошибке. */
-int fileMappingClose(FileMapping *mapping);
+void fileMappingClose(FileMapping *mapping);
