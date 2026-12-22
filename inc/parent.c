@@ -1,121 +1,131 @@
 /*
-stdin → parent → pipe[0] → child1 → pipe[1] → child2 → pipe[2] → parent → stdout
-        читает              UPPER              пробел→_
-        строки              CASE
+stdin -> parent -> child1 -> child2 -> parent -> stdout
+                   UPPER     пробел -> _
 
-
+Строка лежит в общем файле, отображённом в память (mmap).
+Процессы по очереди меняют её и передают друг другу сигнал SIGUSR1.
 */
-#define _POSIX_C_SOURCE 200809L // Portable Operating System Interface
+#define _POSIX_C_SOURCE 200809L
 
 #include "fileMapping.h"
 
-#include <stdio.h>     // getline, printf, stdin
-#include <stdlib.h>    // free
-#include <unistd.h>    // write, read, fork, dup2, close, execv
-#include <sys/types.h> // pid_t, ssize_t
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/types.h>
 #include <sys/wait.h>
-#include <string.h>
-#include <errno.h>
+#include <unistd.h>
 
 int main(void)
 {
-    FILE *out = fopen("file", "wb");
-    if (out == NULL)
+    // Блокируем сигналы до fork. Дети унаследуют маску, поэтому SIGUSR1,
+    // пришедший раньше времени, не убьёт процесс, а подождёт sigwait.
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGCHLD); // приходит, если какой-то ребёнок завершился
+    if (sigprocmask(SIG_BLOCK, &set, NULL) == -1)
     {
-        printf("main - fopen failed, %s\n", strerror(errno));
-        return EXIT_FAILURE;
+        perror("sigprocmask");
+        return 1;
     }
 
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t length;
+    char fname[64];
+    sprintf(fname, "/tmp/lab4_%d", getpid());
 
-    size_t total_length = 0;
-    while ((length = getline(&line, &capacity, stdin)) != -1)
+    FileMapping *mapping = fileMappingCreate(fname, sizeof(SharedData));
+    if (mapping == NULL)
+        return 1;
+    SharedData *shared = fileMappingGetPointer(mapping);
+    shared->finished = 0;
+
+    // child2 запускаем первым, потому что child1 нужно знать его pid
+    pid_t child2 = fork();
+    if (child2 == -1)
     {
-        total_length += length;
-        if (fwrite(line, 1, (size_t)length, out) != (size_t)length)
+        perror("fork");
+        fileMappingClose(mapping);
+        unlink(fname);
+        return 1;
+    }
+    if (child2 == 0)
+    {
+        execl("./child2", "child2", fname, NULL);
+        perror("execl child2"); // сюда попадём, только если execl не сработал
+        exit(1);
+    }
+
+    char child2Pid[16];
+    sprintf(child2Pid, "%d", child2);
+
+    pid_t child1 = fork();
+    if (child1 == -1)
+    {
+        perror("fork");
+        kill(child2, SIGTERM);
+        waitpid(child2, NULL, 0);
+        fileMappingClose(mapping);
+        unlink(fname);
+        return 1;
+    }
+    if (child1 == 0)
+    {
+        execl("./child1", "child1", fname, child2Pid, NULL);
+        perror("execl child1");
+        exit(1);
+    }
+
+    fprintf(stderr, "parent pid=%d, child1 pid=%d, child2 pid=%d, файл %s\n",
+            getpid(), child1, child2, fname);
+
+    int error = 0;
+    // fgets пишет строку сразу в общую память
+    while (fgets(shared->data, BUF_SIZE, stdin) != NULL)
+    {
+        kill(child1, SIGUSR1); // строка готова, отдаём её child1
+
+        int sig;
+        sigwait(&set, &sig); // ждём, пока child2 вернёт обработанную строку
+        if (sig == SIGCHLD)
         {
-            printf("main - fwrite failed, %s\n", strerror(errno));
-            free(line);
-            fclose(out);
-            return EXIT_FAILURE;
+            // ребёнок умер, ответа не будет
+            fprintf(stderr, "Ошибка: дочерний процесс завершился\n");
+            error = 1;
+            break;
         }
-    }
-    free(line);
-    fclose(out);
-    if (total_length == 0)
-    {
-        return 0;
+
+        printf("%s", shared->data);
+        fflush(stdout);
     }
 
-    FileMapping *shared = fileMappingCreate("file");
-    if (shared == NULL)
+    if (error)
     {
-
-        return EXIT_FAILURE;
+        kill(child1, SIGTERM);
+        kill(child2, SIGTERM);
     }
-
-    pid_t child1_pid = fork();
-    if (child1_pid == -1)
+    else
     {
-        printf("main - fork for child1 failed, %s\n", strerror(errno));
-        fileMappingClose(shared);
-        return EXIT_FAILURE;
-    }
-    // Отныне код выполняется двумя процессами: родительский и дочерний
-    // child1_pid = PID > 0 (в родительском)
-    // child1_pid = 0 в дочернем и выполняется блок ниже:
-    if (child1_pid == 0)
-    { // если мы внутри дочернего процесса
-        char *args[] = {"./child1", "file", NULL};
-        int result = execv("./child1", args); // Далее код выполняется только родителем
-        if (result != 0)
-            return EXIT_FAILURE;
+        // ввод закончился: ставим флаг, child1 сам передаст его child2
+        shared->finished = 1;
+        kill(child1, SIGUSR1);
     }
 
     int status;
-    pid_t ret = waitpid(child1_pid, &status, 0);
-    if (ret == -1)
+    waitpid(child1, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
     {
-        printf("main - waitpid for child1 failed, %s\n", strerror(errno));
-        fileMappingClose(shared);
-        return EXIT_FAILURE;
+        fprintf(stderr, "child1 завершился с ошибкой\n");
+        error = 1;
+        kill(child2, SIGTERM); // иначе child2 будет ждать сигнала вечно
+    }
+    waitpid(child2, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    {
+        fprintf(stderr, "child2 завершился с ошибкой\n");
+        error = 1;
     }
 
-    pid_t child2_pid = fork();
-    if (child2_pid == -1)
-    {
-        printf("main - fork for child2 failed, %s\n", strerror(errno));
-        fileMappingClose(shared);
-        return EXIT_FAILURE;
-    }
-    // Снова код выполняется родителем и дочерним процессом
-    if (child2_pid == 0)
-    {
-        char *args[] = {"./child2", "file", NULL};
-        int result = execv("./child2", args);
-        if (result != 0)
-            return EXIT_FAILURE;
-    }
-
-    ret = waitpid(child2_pid, &status, 0);
-    if (ret == -1)
-    {
-        printf("main - waitpid for child2 failed, %s\n", strerror(errno));
-        fileMappingClose(shared);
-        return EXIT_FAILURE;
-    }
-
-    unsigned char *data = fileMappingGetPointer(shared);
-    size_t size = fileMappingGetSize(shared);
-    printf("\n");
-    for (size_t i = 0; i < size; ++i)
-    {
-        printf("%c", data[i]);
-    }
-    printf("\n");
-    fileMappingClose(shared);
-
-    return 0;
+    fileMappingClose(mapping);
+    unlink(fname);
+    return error;
 }
